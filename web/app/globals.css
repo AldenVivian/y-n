@@ -1,0 +1,32 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  @apply bg-paper text-ink antialiased;
+  background-image: radial-gradient(circle at 20% -10%, #efe9ff 0%, transparent 45%),
+    radial-gradient(circle at 90% 0%, #ffe9f3 0%, transparent 40%);
+  background-attachment: fixed;
+}
+
+/* Thin scrollbars inside the chat surface */
+.scroll-soft {
+  scrollbar-width: thin;
+  scrollbar-color: #cdc6e6 transparent;
+}
+.scroll-soft::-webkit-scrollbar {
+  width: 8px;
+}
+.scroll-soft::-webkit-scrollbar-thumb {
+  background: #cdc6e6;
+  border-radius: 9999px;
+}

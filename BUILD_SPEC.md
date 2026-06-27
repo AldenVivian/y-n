@@ -4,6 +4,8 @@ A self-hosted, stateful, branching interactive-fiction app. Users text fictional
 
 > **Rename freely.** "Living Stories" is a placeholder. This document is the source of truth for the build; the conversation that produced it is not available to you, so everything you need should be here. If something is genuinely ambiguous, see **§12 Decisions needing human input** before guessing.
 
+> **Revision note (2026-06-27, research-driven).** This spec was updated after a review of Y/n's App Store / Google Play / category user sentiment — see [`research/yn-user-research.md`](research/yn-user-research.md). Changes touch §1 (positioning), §6 (new `stories` columns: `proactive_enabled`, `model`, `sampling`, `is_mature`), §7.1 (durable-state memory anchor + anti-slop persona contract), §7.2 (`regenerate` + `export` endpoints, SSE reliability), §7.6 (relationship indicator + user controls), §10 (Phases 2–4 acceptance criteria), and §12.5 (recommended content-stance default). Every edit stays inside the v1 scope fenced in §11.
+
 ---
 
 ## 1. Project goal & why the architecture is shaped this way
@@ -17,6 +19,13 @@ This is a portfolio/demo project aimed at an audience that **self-hosts its own 
 The proactive-characters feature is the differentiator: it converts a session-based game into an always-on relationship and directly targets re-engagement / time-in-app, which is the business metric the target audience cares about.
 
 Keep the inference layer first-class. Everything else (DB, queue, frontend, deploy target) can be boring and conventional.
+
+**Positioning (research-backed).** Lead the demo and README with the four things this design wins on — each maps to a top, verified complaint about Y/n or the broader AI-roleplay category (see [`research/yn-user-research.md`](research/yn-user-research.md)):
+
+1. **No message caps or ads.** The #1 verified Y/n complaint is the daily message limit with escalating multi-hour cooldowns (15–20h). A self-hosted, non-commercial demo has no reason to impose them — so don't.
+2. **Rewind = undo / regenerate / branch.** The append-only tree (§7.3) gives users a top-requested feature essentially for free.
+3. **Proactive characters, with guardrails the incumbents lack** (§7.4) — "characters that message first / feel alive" is what the category is racing toward; the guardrails are what make it responsible.
+4. **Self-hosted inference = filter control.** Blunt, inconsistent censorship is the category's #1 one-star driver; we own sampling and guardrails instead of inheriting a vendor's filter.
 
 ---
 
@@ -147,7 +156,11 @@ create table stories (
   last_user_message_at      timestamptz,
   next_proactive_eligible_at timestamptz,         -- cooldown gate
   proactive_streak          int not null default 0, -- consecutive proactives w/o user reply
-  open_threads    jsonb not null default '[]'     -- e.g. ["unanswered question from Mara"]
+  open_threads    jsonb not null default '[]',    -- e.g. ["unanswered question from Mara"]
+  proactive_enabled boolean not null default true, -- per-story proactive toggle (§7.4 guardrail; global toggle lives on the user profile)
+  model           text not null default 'Qwen/Qwen3-14B', -- pinned per story so its voice stays stable across server/model upgrades
+  sampling        jsonb not null default '{}',    -- frozen sampling overrides for this story (temp/top_p/penalties)
+  is_mature       boolean not null default false  -- opt-in mature-content gate (see §12.5)
 );
 
 -- Characters in a story; persona drives generation.
@@ -178,6 +191,8 @@ create index on stories (next_proactive_eligible_at)
   where next_proactive_eligible_at is not null;
 ```
 
+> **Why `model`/`sampling` are pinned per story:** a recurring, severe category complaint is personality/continuity loss after an app silently changes its model (the Replika "lobotomy" precedent). Pinning the served model + sampling config to the story keeps a playthrough's voice stable even when we upgrade the pod. The **global** proactive toggle (and quiet-hours / timezone) belong on a per-user profile/settings row, not on `stories`.
+
 **`state_snapshot` shape** (per node — the affinity/flags as of that point):
 
 ```json
@@ -201,7 +216,9 @@ create index on stories (next_proactive_eligible_at)
 - Serve **Qwen3-14B** via vLLM's OpenAI-compatible server on the RunPod pod, exposed over HTTPS, gated by a bearer token (`INFERENCE_API_KEY`).
 - Launch flags (in `inference/start.sh`): model id, `--enable-prefix-caching` (story history is a huge shared prefix every turn — this is cheap throughput), reasonable `--max-model-len` (start 16384), `--gpu-memory-utilization` tuned to the card.
 - **Sampling for narrative quality** (defaults; expose as config): `temperature 0.9`, `top_p 0.95`, `frequency_penalty 0.1`, `presence_penalty 0.1`. Higher penalties reduce "AI slop" (repetitive purple-prose clichés). Use **negative/system prompting** to suppress cliché filler.
+- **Persona contract (anti-slop).** Every generation runs under a tight system-prompt contract per character: stay in voice, never narrate as the AI or break character, avoid repetition and stock filler phrases (including meta words like "variables"), and keep replies text-message length unless the scene clearly calls for more. "Robotic, repetitive dialogue" is a verified Y/n complaint and the category's most common immersion-killer — so treat dialogue quality as a Phase-2 acceptance bar (§10), not a tuning afterthought.
 - **Context strategy v1:** keep the active window within ~8k–16k tokens. If the thread exceeds it, **truncate oldest** (keep persona + last N exchanges). A rolling summary is a stretch (§11), not v1.
+- **Durable state must survive truncation (memory anchor).** Regardless of how many raw turns are dropped, every prompt always includes (a) each character's `persona`, and (b) a compact **State Header** rendered from the *current node's* `state_snapshot` — affinity values, active flags, and plot (act/location) — plus a short bulleted "established facts" list. Truncation may only ever drop *middle* raw exchanges; it must never drop the persona or the State Header. Memory is simultaneously the top praise theme *and* a top failure theme for Y/n and the whole category, so anchoring durable structured state is the highest-leverage v1 hardening — and it captures most of the benefit of rolling summarization without the complexity.
 
 ### 7.2 Backend API (FastAPI)
 
@@ -215,7 +232,9 @@ All routes except health require a valid Supabase JWT (verify via JWKS in `core/
 | `GET /stories/{id}` | Return the **active thread**: nodes from root down to `current_node_id` (see CTE below). |
 | `POST /stories/{id}/messages` | Body `{content}`. Appends a `user` node as a child of `current_node_id`, builds the prompt, **streams** the character/narrator reply via **SSE**, then persists the reply node + updated `state_snapshot`, advances `current_node_id`, updates `last_user_message_at`, resets `proactive_streak`, recomputes `open_threads`, and sets `next_proactive_eligible_at`. |
 | `POST /stories/{id}/rewind` | Body `{node_id}`. Validates the node belongs to the story, sets `current_node_id = node_id`. Returns the thread up to that node. New sends now branch from here. |
+| `POST /stories/{id}/messages/{node_id}/regenerate` | Reroll a `character`/`narrator` node: re-run generation against the *same parent and prompt*, insert the result as a **sibling** (new child of `node_id`'s parent), and point `current_node_id` at it. The previous sibling is retained (it's the tree — free). Streams over SSE like `/messages`. Satisfies the top "regenerate / swipe between responses" request. |
 | `GET /stories/{id}/branches` | (Optional) List branch points (nodes with >1 child) for a rewind UI. |
+| `GET /stories/{id}/export` | Return the whole story as JSON (characters + the entire message tree, not just the active thread) for user-owned backup. Answers the category-wide "don't wipe my data" fear. |
 
 **Active-thread retrieval** (recursive CTE, walk up from the leaf then reverse):
 
@@ -229,6 +248,8 @@ select * from thread order by created_at asc;
 ```
 
 **SSE proxy pattern:** the endpoint opens a streaming completion against vLLM, yields `text/event-stream` chunks to the client as tokens arrive, accumulates the full text, and on stream end runs persistence in the same handler (or hands off to a small `services/story` function). Do **not** use HTML `<form>` semantics on the client; use fetch + `EventSource`/streamed response handling.
+
+**Reliability (required):** the stream must never silently hang — "the app freezes / the bot stops responding" is a verified Y/n complaint. On upstream error or timeout, emit an explicit SSE error event so the client can surface it and offer retry. The server accumulates the reply independently of the client connection, so a completed generation is persisted (or cleanly discarded if it never produced output) **even if the client disconnects mid-stream** — never leave a half-written node as the active leaf.
 
 ### 7.3 Branching / rewind mechanic
 
@@ -290,6 +311,9 @@ create table push_subscriptions (
 - App Router + TypeScript + Tailwind. **PWA** with a service worker for web push (request permission, register SW, POST the subscription to the backend).
 - **Texting UI:** phone-framed chat surface, message bubbles distinguishing user / character / narrator, character name + avatar, **live streaming** of the character reply consuming the SSE stream (typing indicator → tokens fill in).
 - **Rewind UI:** let the user tap a past message to "rewind to here," calling `POST /rewind`; visually indicate they've branched. (A branch tree view is optional polish.)
+- **Regenerate / branch affordance:** let the user reroll the latest character reply (`/regenerate`) and swipe between alternate generations — these are siblings on the tree, the same branching primitive as rewind.
+- **Relationship indicator:** show a lightweight per-character mood/affinity meter derived from `state_snapshot.affinity` (−100..100) and animate it when it shifts after a turn. Surfacing the relationship state is a big part of what makes characters "feel alive" — a top praised quality — and it's nearly free over data we already store.
+- **Controls:** expose the per-story **proactive toggle**, **quiet hours**, the global proactive switch, and an **Export story** action (`/export`) in settings. Surfacing the proactive controls heads off the "unwanted/embarrassing notification" backlash seen across the category.
 - **New story flow:** pick/enter a premise → calls `POST /stories` → drops into the opening scene.
 - Auth via the Supabase client; attach the JWT to API calls.
 - Deploy to Vercel (allowed per C2). For visual direction, build something intentional rather than default-looking; treat it like a real consumer app.
@@ -307,7 +331,7 @@ This is half the impression — treat it as a shipped feature, not an afterthoug
 
 - **Live dashboard:** scrape vLLM's Prometheus `/metrics` (running/waiting requests, KV-cache utilization, throughput, **TTFT**, end-to-end latency) into **Grafana** (Grafana Cloud free tier is fine). Commit the dashboard JSON to `infra/grafana/`.
 - **The money chart:** `tools/loadtest/` — a **k6** or asyncio script that drives the inference endpoint at **increasing concurrency** and records tokens/sec and latency. Plus a small calculator: `cost_per_million_tokens = (pod_$/hr) / (tokens/hr)`.
-- **README must end with:** (1) the architecture diagram, (2) a **throughput-vs-concurrency** chart showing how batching changes unit economics, and (3) the **cost-per-million-tokens** figure. This is the artifact that proves "I understand inference economics."
+- **README must end with:** (1) the architecture diagram, (2) a **throughput-vs-concurrency** chart showing how batching changes unit economics, and (3) the **cost-per-million-tokens** figure. This is the artifact that proves "I understand inference economics." The README should also *open* with the research-backed positioning from §1, so a reader meets the product story before the infra story.
 
 ---
 
@@ -356,13 +380,13 @@ Build in order; each phase should leave the system in a working, demoable state.
   *Done when:* a test script streams a completion through the backend inference client against the live pod.
 
 - **Phase 2 — Core story loop (no proactive).** `POST /stories` (opening + characters), `POST /stories/{id}/messages` with SSE streaming and tree persistence + `state_snapshot` updates, `GET /stories/{id}` via the CTE.
-  *Done when:* a full playthrough works over the API; messages are stored as a tree; affinity/plot in `state_snapshot` visibly evolves across turns.
+  *Done when:* a full playthrough works over the API; messages are stored as a tree; affinity/plot in `state_snapshot` visibly evolves across turns; the **State Header** (persona + current affinity/flags/plot + established facts) is injected on every prompt and survives context truncation (a fact established early is still honored after the window has rolled); dialogue stays in character without obvious repetition/slop; and the SSE stream surfaces errors explicitly and persists the reply node even on mid-stream client disconnect.
 
-- **Phase 3 — Rewind.** `current_node_id`, branching on send-from-past-node, `POST /rewind`.
-  *Done when:* rewinding to an earlier node and sending a different message yields a divergent branch while the original branch remains intact and its state is preserved.
+- **Phase 3 — Rewind & regenerate.** `current_node_id`, branching on send-from-past-node, `POST /rewind`, and `POST /.../{node_id}/regenerate` (reroll as a sibling).
+  *Done when:* rewinding to an earlier node and sending a different message yields a divergent branch while the original branch remains intact and its state is preserved; and regenerating a reply produces an alternate sibling the user can switch between, with no node deleted.
 
-- **Phase 4 — Frontend.** Next.js PWA texting UI, Supabase auth, streaming bubbles, new-story flow, rewind interaction.
-  *Done when:* a story is fully playable in the browser end-to-end, including rewind.
+- **Phase 4 — Frontend.** Next.js PWA texting UI, Supabase auth, streaming bubbles, new-story flow, rewind + regenerate interaction, relationship indicator, settings (proactive toggle / quiet hours / export).
+  *Done when:* a story is fully playable in the browser end-to-end, including rewind, regenerate, and a visible relationship state that updates across turns.
 
 - **Phase 5 — Proactive characters.** Beat scan + `generate_proactive_message` + cooldown/backoff/streak guards + per-story toggle.
   *Done when:* leaving a story idle past the threshold causes a proactive in-character message to be generated and stored as a node; cooldown and `max_streak` are respected; the toggle suppresses it.
@@ -400,7 +424,7 @@ Surface these to the human rather than guessing:
 2. **Final model choice.** Default Qwen3-14B. If swapping to a roleplay fine-tune, confirm the **license** permits this use.
 3. **Accounts/keys:** Supabase project, Upstash Redis, Resend (+ sending domain with SPF/DKIM), Vercel, GPU host.
 4. **Domain** for the web app and the VAPID `mailto:` subject.
-5. **Content boundaries & moderation.** The product is romance/fanfic-adjacent fiction. Decide the content policy, whether any age-gating or moderation is required, and document it before launch. This is a product/safety decision, not an implementation detail.
+5. **Content boundaries & moderation.** The product is romance/fanfic-adjacent fiction. Decide the content policy, whether any age-gating or moderation is required, and document it before launch. This is a product/safety decision, not an implementation detail. *Research-backed default to confirm:* user reviews show both strong demand for creative freedom and concern about 18+ content reaching a young audience. Proposed minimal v1 stance — a single `is_mature` flag per story (§6) plus an opt-in UI gate and a posted content policy; **defer** automated moderation and age-verification to post-v1 (it's its own project and a regulatory rabbit hole). Confirm before shipping.
 6. **Proactive timing defaults** (idle threshold, cooldown, max streak, quiet hours) — sensible defaults are in §9; confirm before shipping.
 
 ---

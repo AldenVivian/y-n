@@ -1,0 +1,12 @@
+{
+  "model": "Qwen/Qwen3-14B",
+  "_note": "ILLUSTRATIVE sample (NVIDIA L4 24GB, vLLM, prefix caching). Replace by running loadtest.py against your live RunPod pod.",
+  "results": [
+    {"concurrency": 1,  "requests": 32, "errors": 0, "wall_s": 18.7, "total_tokens": 1024, "throughput_tok_s": 54.8,  "ttft_p50_s": 0.21, "ttft_p95_s": 0.34, "e2e_p50_s": 4.6, "e2e_p95_s": 5.1},
+    {"concurrency": 2,  "requests": 32, "errors": 0, "wall_s": 10.2, "total_tokens": 1024, "throughput_tok_s": 100.4, "ttft_p50_s": 0.24, "ttft_p95_s": 0.41, "e2e_p50_s": 4.8, "e2e_p95_s": 5.6},
+    {"concurrency": 4,  "requests": 32, "errors": 0, "wall_s": 5.6,  "total_tokens": 1024, "throughput_tok_s": 182.9, "ttft_p50_s": 0.29, "ttft_p95_s": 0.52, "e2e_p50_s": 5.1, "e2e_p95_s": 6.4},
+    {"concurrency": 8,  "requests": 64, "errors": 0, "wall_s": 6.4,  "total_tokens": 2048, "throughput_tok_s": 320.0, "ttft_p50_s": 0.38, "ttft_p95_s": 0.71, "e2e_p50_s": 5.7, "e2e_p95_s": 7.9},
+    {"concurrency": 16, "requests": 64, "errors": 0, "wall_s": 3.9,  "total_tokens": 2048, "throughput_tok_s": 525.1, "ttft_p50_s": 0.55, "ttft_p95_s": 1.18, "e2e_p50_s": 6.9, "e2e_p95_s": 10.2},
+    {"concurrency": 32, "requests": 128,"errors": 0, "wall_s": 4.8,  "total_tokens": 4096, "throughput_tok_s": 781.3, "ttft_p50_s": 0.94, "ttft_p95_s": 2.31, "e2e_p50_s": 9.1, "e2e_p95_s": 14.7}
+  ]
+}
